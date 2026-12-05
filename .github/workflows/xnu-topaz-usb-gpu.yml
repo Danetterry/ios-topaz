@@ -218,6 +218,171 @@ jobs:
            		next += fPanelUS;
            	}
           PATCH
+          cat > dxb/patches/0957-topaz-vig-latch-breakdown.patch <<'PATCH'
+          --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
+          +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+          @@ -193,7 +193,7 @@
+           	uint64_t      fScanPhys;      /* what VIG0 currently fetches */
+           	uint32_t      fScanStride;
+           	uint32_t      fBootSrc, fBootStride;
+          -	bool          directPresent(const uint8_t *rec);
+          +	bool          directPresent(const uint8_t *rec, bool *gpuScan);
+           	/*
+           	 * Direct frames go to a thread of ours (presenter): SwapEnd returns at once and backboardd is
+           	 * at its next frame while this one waits for the GPU and the MDP's latch (8-10 ms a frame,
+          @@ -205,8 +205,8 @@
+           	unsigned      fQFirst, fQWaiting;
+           	bool          fQStarted;
+           	bool          fMeasureGpuLatch;
+          -	uint32_t      fGpuScanRequests;
+          -	void          recordGpuLatch(uint32_t before, bool latched, uint64_t elapsedNs);
+          +	bool          fWaitForVigLatch;
+          +	void          recordGpuLatch(bool gpuScan, uint32_t pending, uint64_t beforeNs, uint64_t waitNs);
+           	void          presenter(void);
+           	static void   presenterMain(void *self, wait_result_t result);
+           	void          showDirect(const uint8_t *rec, SweetSurface **held);
+          @@ -253,7 +253,7 @@
+           	void addClient(IOMobileFramebufferUserClient *client);
+           	void removeClient(IOMobileFramebufferUserClient *client);
+           	void swap(const uint8_t *rec);
+          -	void present(const uint8_t *rec);
+          +	void present(const uint8_t *rec, bool *gpuScan = nullptr);
+           };
+           
+           /*
+          @@ -470,7 +470,9 @@
+           	uint32_t measureGpuLatch = 0;
+           	(void)PE_parse_boot_argn("sweetpresentstats", &measureGpuLatch, sizeof(measureGpuLatch));
+           	fMeasureGpuLatch = measureGpuLatch != 0;
+          -	fGpuScanRequests = 0;
+          +	uint32_t waitForVigLatch = 0;
+          +	(void)PE_parse_boot_argn("sweetfb_vigwait", &waitForVigLatch, sizeof(waitForVigLatch));
+          +	fWaitForVigLatch = waitForVigLatch != 0;
+           	uint32_t sync = 0;
+           	if (!(PE_parse_boot_argn("sweetfb_sync", &sync, sizeof(sync)) && sync != 0) && (fQLock = IOLockAlloc()) != NULL) {
+           		thread_t thread;
+          @@ -939,16 +941,26 @@
+           		IOLockUnlock(fLock);
+           		sweet_hold_set(dropped, false);
+           		const bool measure = fMeasureGpuLatch && fQLock != NULL;
+          -		const uint32_t before = measure ? __atomic_load_n(&fGpuScanRequests, __ATOMIC_RELAXED) : 0;
+          -		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
+          -		present(rec);
+          -		for (int t = 0; t < 250 && (fCtl0[0x18 / 4] & 0x20001) != 0; t++) {
+          -			IODelay(100);                           /* until the MDP has latched it */
+          -		}
+          -		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
+          -		sweet_fps_wait_ns += wns;
+          +		bool gpuScan = false;
+          +		const uint64_t started = mach_absolute_time();
+          +		present(rec, &gpuScan);
+          +		const uint64_t programmed = measure ? mach_absolute_time() : 0;
+          +		/* A direct VIG0 address update is acknowledged by the VIG0 flush bit. */
+          +		const uint32_t mask = (fWaitForVigLatch && gpuScan) ? 1u : 0x20001u;
+          +		uint32_t pending = fCtl0[0x18 / 4];
+          +		for (int t = 0; t < 250 && (pending & mask) != 0; t++) {
+          +			IODelay(100);
+          +			pending = fCtl0[0x18 / 4];
+          +		}
+          +		const uint64_t finished = mach_absolute_time();
+          +		uint64_t elapsedNs = 0;
+          +		absolutetime_to_nanoseconds(finished - started, &elapsedNs);
+          +		sweet_fps_wait_ns += elapsedNs;
+           		if (measure) {
+          -			recordGpuLatch(before, (fCtl0[0x18 / 4] & 1u) == 0, wns);
+          +			uint64_t beforeNs = 0, waitNs = 0;
+          +			absolutetime_to_nanoseconds(programmed - started, &beforeNs);
+          +			absolutetime_to_nanoseconds(finished - programmed, &waitNs);
+          +			recordGpuLatch(gpuScan, pending, beforeNs, waitNs);
+           		}
+           		IOLockLock(fLock);
+           		memcpy(shown, fShowHold, sizeof(shown));
+          @@ -966,32 +978,35 @@
+           
+           /* Called only by the direct presenter thread when enabled. */
+           void
+          -AppleCLCD::recordGpuLatch(uint32_t before, bool latched, uint64_t elapsedNs)
+          +AppleCLCD::recordGpuLatch(bool gpuScan, uint32_t pending, uint64_t beforeNs, uint64_t waitNs)
+           {
+          -	static uint64_t start, elapsedTotal;
+          -	static unsigned shown, timedOut, other;
+          +	static uint64_t start, beforeTotal, waitTotal;
+          +	static unsigned shown, timedOut, other, ctlStillPending;
+           	const uint64_t now = mach_absolute_time();
+           	if (start == 0) {
+           		start = now;
+           		return;
+           	}
+          -	const uint32_t requests = __atomic_load_n(&fGpuScanRequests, __ATOMIC_RELAXED);
+          -	if (requests - before != 1) {
+          +	if (!gpuScan) {
+           		other++;
+          -	} else if (latched) {
+          +	} else if ((pending & 1u) == 0) {
+           		shown++;
+          -		elapsedTotal += elapsedNs;
+          +		beforeTotal += beforeNs;
+          +		waitTotal += waitNs;
+          +		ctlStillPending += (pending & 0x20000u) != 0;
+           	} else {
+           		timedOut++;
+           	}
+           	uint64_t windowNs = 0;
+           	absolutetime_to_nanoseconds(now - start, &windowNs);
+           	if (windowNs >= 1000000000ull) {
+          -		IOLog("SWEET GPU PRESENT: %u latched in %llu ms, %u timed out, %u other, %llu us average present + latch\n",
+          -		    shown, windowNs / 1000000, timedOut, other, shown != 0 ? elapsedTotal / 1000 / shown : 0);
+          +		IOLog("SWEET GPU PRESENT: %u latched in %llu ms, %u timed out, %u other, %llu us average present + latch; "
+          +		    "%llu us before MDP, %llu us MDP wait, %u CTL still pending\n",
+          +		    shown, windowNs / 1000000, timedOut, other, shown != 0 ? (beforeTotal + waitTotal) / 1000 / shown : 0,
+          +		    shown != 0 ? beforeTotal / 1000 / shown : 0, shown != 0 ? waitTotal / 1000 / shown : 0, ctlStillPending);
+           		start = now;
+          -		elapsedTotal = 0;
+          -		shown = timedOut = other = 0;
+          +		beforeTotal = waitTotal = 0;
+          +		shown = timedOut = other = ctlStillPending = 0;
+           	}
+           }
+           
+          @@ -1311,7 +1326,7 @@
+            * fall back to the copy path.
+            */
+           bool
+          -AppleCLCD::directPresent(const uint8_t *rec)
+          +AppleCLCD::directPresent(const uint8_t *rec, bool *gpuScan)
+           {
+           	if (fVig0 == NULL) {
+           		return false;
+          @@ -1352,8 +1367,8 @@
+           				if (s->gpuPool) {
+           					/* GPU pool memory (write-combined): the MDP scans the surface itself, no copy */
+           					scanFrom(pa, s->bytesPerRow);
+          -					if (fMeasureGpuLatch) {
+          -						__atomic_add_fetch(&fGpuScanRequests, 1u, __ATOMIC_RELAXED);
+          +					if (gpuScan != nullptr) {
+          +						*gpuScan = true;
+           					}
+           				} else if (fFlip[0] != NULL) {
+           					flipFrom((const uint8_t *)(va + s->offset + (uint64_t)oy * s->bytesPerRow + (uint64_t)ox * 4),
+          @@ -1382,7 +1397,7 @@
+           }
+           
+           void
+          -AppleCLCD::present(const uint8_t *rec)
+          +AppleCLCD::present(const uint8_t *rec, bool *gpuScan)
+           {
+           	uint32_t mask = get32(rec, 0x104);
+           	static int console_only = -1;
+          @@ -1397,7 +1412,7 @@
+           		return;
+           	}
+           	fConsShown = false;
+          -	if (directPresent(rec)) {
+          +	if (directPresent(rec, gpuScan)) {
+           		if (!fConsolePaused) {
+           			int quiet = 0;
+           			fConsolePaused = true;
+          PATCH
           compat=dxb/patches/0999-xcode16-iorpc.patch
           curl -fsSL --retry 3 -o "$compat" https://raw.githubusercontent.com/nosqd/ios-sapphire/927ee5a62928d4c0fbea1ce79eb16f6c55aaa381/xnu/patches/0141-sapphire-iorpc-kernelcontent.patch
           printf '%s  %s\n' 781e1c06cbfe8c199f4c4bc86842338ba99a3684b6261c9d2987ccd9b32c3906 "$compat" | shasum -a 256 -c -
@@ -239,8 +404,9 @@ jobs:
           grep -Eq 'GPU_POOL_SIZE +0x30000000ull' xnu/iokit/Kernel/arm/TopazAdreno.cpp
           grep -q 'SWEET GPU PRESENT:' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweetfb_phase60' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'sweetfb_vigwait' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -Fq 'const bool measure = fMeasureGpuLatch && fQLock != NULL;' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
-          if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0999)-' ../xnu-build.log; then exit 1; fi
+          if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0957|0999)-' ../xnu-build.log; then exit 1; fi
 
       - name: Collect verified kernel
         run: |
