@@ -99,7 +99,7 @@ jobs:
            		fDirty = false;                                 /* (anything older not shown at all) */
            		IOLockUnlock(fLock);
            		sweet_hold_set(dropped, false);
-          +		const bool measure = fMeasureGpuLatch && fQStarted;
+          +		const bool measure = fMeasureGpuLatch && fQLock != NULL;
           +		const uint32_t before = measure ? __atomic_load_n(&fGpuScanRequests, __ATOMIC_RELAXED) : 0;
            		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
            		present(rec);
@@ -109,7 +109,7 @@ jobs:
            		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
            		sweet_fps_wait_ns += wns;
           +		if (measure) {
-          +			recordGpuLatch(before, (fCtl0[0x18 / 4] & 0x20001) == 0, wns);
+          +			recordGpuLatch(before, (fCtl0[0x18 / 4] & 1u) == 0, wns);
           +		}
            		IOLockLock(fLock);
            		memcpy(shown, fShowHold, sizeof(shown));
@@ -228,6 +228,10 @@ jobs:
 
       - name: Build kernel
         working-directory: dxb
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: url.https://github.com/zystem/BearSSL.git.insteadOf
+          GIT_CONFIG_VALUE_0: https://www.bearssl.org/git/BearSSL
         run: |
           bash build.sh 2>&1 | tee ../xnu-build.log
           grep -q 'kernelContent = message' xnu/iokit/Kernel/IOUserServer.cpp
@@ -235,6 +239,7 @@ jobs:
           grep -Eq 'GPU_POOL_SIZE +0x30000000ull' xnu/iokit/Kernel/arm/TopazAdreno.cpp
           grep -q 'SWEET GPU PRESENT:' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweetfb_phase60' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -Fq 'const bool measure = fMeasureGpuLatch && fQLock != NULL;' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0999)-' ../xnu-build.log; then exit 1; fi
 
       - name: Collect verified kernel
