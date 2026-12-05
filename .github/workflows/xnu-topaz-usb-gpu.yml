@@ -431,6 +431,62 @@ jobs:
            		if (!rcg_set(0x101c, 1, 1)) {                   /* parent 1 = GPU_CC_PLL0_OUT_MAIN */
            			return false;
           PATCH
+          cat > dxb/patches/0959-topaz-rpm-independent-doorbell.patch <<'PATCH'
+          --- a/iokit/Kernel/arm/TopazRpm.cpp
+          +++ b/iokit/Kernel/arm/TopazRpm.cpp
+          @@ -18,7 +18,6 @@
+           #define LOG(fmt, ...)       IOLog("TopazRpm: " fmt "\n", ##__VA_ARGS__)
+           
+           extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+          -extern "C" void topaz_apcs_kick(unsigned bit);
+           
+           #define MSG_RAM_PA          0x045F0000ull
+           #define MSG_RAM_SIZE        0x7000u
+          @@ -26,6 +25,10 @@
+           #define TOC_MAGIC           0x67727430u     /* "grt0" */
+           #define FIFO_AP2R           0x61703272u     /* "ap2r" */
+           #define FIFO_R2AP           0x72326170u     /* "r2ap" */
+          +/* qcom,bengal-apcs-hmss-global in the Topaz FDT, IPC register at offset 8. */
+          +#define RPM_APCS_PA         0x0f111000ull
+          +#define RPM_APCS_SIZE       0x1000u
+          +#define RPM_APCS_IPC        8u
+           #define RPM_IPC_BIT         0
+           
+           enum { CMD_VERSION = 0, CMD_VERSION_ACK = 1, CMD_OPEN = 2, CMD_CLOSE = 3, CMD_OPEN_ACK = 4, CMD_TX_DATA = 9,
+          @@ -38,6 +41,7 @@
+           #define RPM_MSG_ERR         0x00727265u     /* "err" */
+           
+           static volatile uint8_t *ram;
+          +static volatile uint32_t *doorbell;
+           static uint32_t tx_off, tx_size, rx_off, rx_size;
+           static bool version_done, open_ack, remote_open, last_err, link_up, link_failed;
+           static uint32_t msg_id;
+          @@ -66,7 +70,9 @@
+           		}
+           	}
+           	wr(tx_off + 4, head);
+          -	topaz_apcs_kick(RPM_IPC_BIT);
+          +	__asm__ volatile ("dsb sy" ::: "memory");
+          +	*doorbell = 1u << RPM_IPC_BIT;
+          +	__asm__ volatile ("dsb sy" ::: "memory");
+           	return true;
+           }
+           
+          @@ -227,6 +233,13 @@
+           link(void)
+           {
+           	uint32_t toc = MSG_RAM_SIZE - TOC_SIZE;
+          +	/* RPM can start before the modem or audio has set up its APCS mapping. */
+          +	const vm_offset_t apcs = ml_io_map(RPM_APCS_PA, RPM_APCS_SIZE);
+          +	if (apcs == 0) {
+          +		LOG("cannot map RPM APCS mailbox");
+          +		return false;
+          +	}
+          +	doorbell = (volatile uint32_t *)(apcs + RPM_APCS_IPC);
+           
+           	ram = (volatile uint8_t *)ml_io_map(MSG_RAM_PA, MSG_RAM_SIZE);
+           	if (ram == NULL || rd(toc) != TOC_MAGIC || rd(toc + 4) > (TOC_SIZE - 8) / 12) {
+          PATCH
           compat=dxb/patches/0999-xcode16-iorpc.patch
           curl -fsSL --retry 3 -o "$compat" https://raw.githubusercontent.com/nosqd/ios-sapphire/927ee5a62928d4c0fbea1ce79eb16f6c55aaa381/xnu/patches/0141-sapphire-iorpc-kernelcontent.patch
           printf '%s  %s\n' 781e1c06cbfe8c199f4c4bc86842338ba99a3684b6261c9d2987ccd9b32c3906 "$compat" | shasum -a 256 -c -
@@ -446,7 +502,9 @@ jobs:
           GIT_CONFIG_KEY_0: url.https://github.com/zystem/BearSSL.git.insteadOf
           GIT_CONFIG_VALUE_0: https://www.bearssl.org/git/BearSSL
         run: |
+          ccache --zero-stats
           bash build.sh 2>&1 | tee ../xnu-build.log
+          grep -q 'cannot map RPM APCS mailbox' xnu/iokit/Kernel/arm/TopazRpm.cpp
           grep -q 'kernelContent = message' xnu/iokit/Kernel/IOUserServer.cpp
           grep -Eq 'DWC3_PA +0x04e00000' xnu/bsd/dev/sweet_usb.c
           grep -Eq 'GPU_POOL_SIZE +0x30000000ull' xnu/iokit/Kernel/arm/TopazAdreno.cpp
@@ -455,7 +513,7 @@ jobs:
           grep -q 'sweetfb_vigwait' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'RPM acknowledged CX level' xnu/iokit/Kernel/arm/TopazAdreno.cpp
           grep -Fq 'const bool measure = fMeasureGpuLatch && fQLock != NULL;' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
-          if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0957|0958|0999)-' ../xnu-build.log; then exit 1; fi
+          if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0957|0958|0959|0999)-' ../xnu-build.log; then exit 1; fi
 
       - name: Report compiler cache statistics
         if: always()
