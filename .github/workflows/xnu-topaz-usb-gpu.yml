@@ -16,6 +16,9 @@ env:
   MACHINE_CONFIG: SWEET
   MAKEFLAGS: -k
   CCACHE_WRAP: ${{ github.workspace }}/ccache-bin
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 1G
+  CCACHE_COMPILERCHECK: content
 
 jobs:
   build:
@@ -39,10 +42,19 @@ jobs:
             sudo chmod +x /usr/local/bin/xcodes
           fi
           mkdir -p "$CCACHE_WRAP"
+          cache_tool="$(command -v ccache)"
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec "%s" "$@"\n' "$(xcrun -find "$t")" > "$CCACHE_WRAP/$t"
+            printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$cache_tool" "$(xcrun -find "$t")" > "$CCACHE_WRAP/$t"
             chmod +x "$CCACHE_WRAP/$t"
           done
+
+      - name: Restore cached kernel objects
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: topaz-xnu-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            topaz-xnu-ccache-v1-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Stage kernel patches and Xcode 16 compatibility
         run: |
@@ -383,6 +395,42 @@ jobs:
            			int quiet = 0;
            			fConsolePaused = true;
           PATCH
+          cat > dxb/patches/0958-topaz-adreno-stock-465.patch <<'PATCH'
+          --- a/iokit/Kernel/arm/TopazAdreno.cpp
+          +++ b/iokit/Kernel/arm/TopazAdreno.cpp
+          @@ -488,6 +488,8 @@
+           	IODelay(1000);
+           }
+           
+          +extern "C" bool topaz_rpm_write(uint32_t set, uint32_t type, uint32_t id, uint32_t key, uint32_t value);
+          +
+           static bool
+           power_up(void)
+           {
+          @@ -511,7 +513,21 @@
+           		IOLog("TopazGPU: GX GDSC: no PWR_ON\n");
+           		return false;
+           	}
+          -	/* gfx3d: 300/600 MHz from GPLL0 (/2, /1), other stock OPPs from gpu_cc_pll0 (the GX corner is not voted) */
+          +	/*
+          +	 * Topaz's GX and CX GDSCs both use the PM6125 S3 rail. All five
+          +	 * stock speed bins pair 465 MHz with CX level 0x80. The RPM must
+          +	 * acknowledge this active vote before we select that clock.
+          +	 */
+          +	if (core_mhz == 465) {
+          +		const uint32_t active = 0, rwcx = 0x78637772, id = 0, vlvl = 0x6c766c76, level = 0x80;
+          +		if (topaz_rpm_write(active, rwcx, id, vlvl, level)) {
+          +			IOLog("TopazGPU: RPM acknowledged CX level %#x for 465 MHz\n", level);
+          +		} else {
+          +			IOLog("TopazGPU: no RPM acknowledgement for 465 MHz, using 300 MHz\n");
+          +			core_mhz = 300;
+          +		}
+          +	}
+          +	/* gfx3d: 300/600 MHz from GPLL0 (/2, /1), other stock OPPs from gpu_cc_pll0. */
+           	if (core_mhz != 300 && core_mhz != 600 && gpu_pll_start(core_mhz)) {
+           		if (!rcg_set(0x101c, 1, 1)) {                   /* parent 1 = GPU_CC_PLL0_OUT_MAIN */
+           			return false;
+          PATCH
           compat=dxb/patches/0999-xcode16-iorpc.patch
           curl -fsSL --retry 3 -o "$compat" https://raw.githubusercontent.com/nosqd/ios-sapphire/927ee5a62928d4c0fbea1ce79eb16f6c55aaa381/xnu/patches/0141-sapphire-iorpc-kernelcontent.patch
           printf '%s  %s\n' 781e1c06cbfe8c199f4c4bc86842338ba99a3684b6261c9d2987ccd9b32c3906 "$compat" | shasum -a 256 -c -
@@ -405,8 +453,14 @@ jobs:
           grep -q 'SWEET GPU PRESENT:' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweetfb_phase60' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
           grep -q 'sweetfb_vigwait' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
+          grep -q 'RPM acknowledged CX level' xnu/iokit/Kernel/arm/TopazAdreno.cpp
           grep -Fq 'const bool measure = fMeasureGpuLatch && fQLock != NULL;' xnu/iokit/Kernel/arm/SweetFramebuffer.cpp
-          if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0957|0999)-' ../xnu-build.log; then exit 1; fi
+          if grep -E 'Skipping patch .*\b(0948|0949|0950|0951|0952|0953|0954|0955|0956|0957|0958|0999)-' ../xnu-build.log; then exit 1; fi
+
+      - name: Report compiler cache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null; then ccache --show-stats; fi
 
       - name: Collect verified kernel
         run: |
